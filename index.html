@@ -7911,7 +7911,7 @@
     player.reserve = WEAPON_SPECS.map(w => w.reserve);
     player.reloading = false; player.reloadProgress = 0;
     player.fireCooldown = 0; player.recoilPitch = 0; player.recoilKick = 0;
-    player.screenShake = 0; player.overdriveTimer = 0;
+    player.screenShake = 0; player.overdriveTimer = 0; player._camRoll = 0; player._camLandDip = 0; player._wasGrounded = true; player._lastBobY = 0;
     player.dashCooldown = 0; player.dashTimer = 0;
     camera.up.set(0, 1, 0);
     camera.rotation.set(0, 0, 0, "YXZ");
@@ -7954,9 +7954,14 @@
   function requestLock() {
     try {
       if (!touchActive && canvas.requestPointerLock) {
-        canvas.requestPointerLock();
+        const res = canvas.requestPointerLock({ unadjustedMovement: true });
+        if (res && typeof res.catch === 'function') {
+          res.catch(() => { try { canvas.requestPointerLock(); } catch (e) {} });
+        }
       }
-    } catch (e) {}
+    } catch (e) {
+      try { if (!touchActive && canvas.requestPointerLock) canvas.requestPointerLock(); } catch (e2) {}
+    }
   }
 
   function queueWave(waveNum) {
@@ -8834,36 +8839,63 @@
     }
     player.pos.copy(nextPos);
 
-    // Camera Recoil & Screen Shake
-    player.recoilPitch = THREE.MathUtils.lerp(player.recoilPitch, 0, Math.min(1, 12 * dt));
-    player.recoilKick = THREE.MathUtils.lerp(player.recoilKick, 0, Math.min(1, 14 * dt));
-    player.screenShake = Math.max(0, player.screenShake - dt * 1.6);
-    muzzleLight.intensity = Math.max(0, muzzleLight.intensity - dt * 36);
+    // Competitive FPS Camera Engine (frame-rate independent 60/144/240Hz)
+    const expRecoil = 1 - Math.exp(-15 * dt);
+    const expKick = 1 - Math.exp(-17 * dt);
+    const expFov = 1 - Math.exp(-17 * dt);
+    const expRoll = 1 - Math.exp(-13 * dt);
+    const expDip = 1 - Math.exp(-14 * dt);
 
-    const shakeX = (Math.random() - 0.5) * player.screenShake * 0.08;
-    const shakeY = (Math.random() - 0.5) * player.screenShake * 0.08;
+    player.recoilPitch = THREE.MathUtils.lerp(player.recoilPitch, 0, expRecoil);
+    player.recoilKick = THREE.MathUtils.lerp(player.recoilKick, 0, expKick);
+    player.screenShake = Math.max(0, player.screenShake - dt * 1.9);
+    muzzleLight.intensity = Math.max(0, muzzleLight.intensity - dt * 38);
+
+    // Harmonic damped shake (no frantic white-noise jitter) + respects settings.shakeScale!
+    const shakeMul = (settings.shakeScale !== undefined ? settings.shakeScale : 1.0);
+    const sAmp = player.screenShake * player.screenShake * 0.09 * shakeMul;
+    const shakeX = Math.sin(worldTime * 46) * sAmp * 0.65;
+    const shakeY = Math.cos(worldTime * 54) * sAmp * 0.75;
+    const shakeZ = Math.sin(worldTime * 38) * sAmp * 0.45;
+
+    // Subtle competitive landing micro-dip
+    if (player._wasGrounded === false && player.grounded) {
+      player._camLandDip = Math.min(0.11, Math.abs(player.vel.y || 0) * 0.012);
+    }
+    player._wasGrounded = player.grounded;
+    player._camLandDip = THREE.MathUtils.lerp(player._camLandDip || 0, 0, expDip);
 
     const horizSpeed = Math.hypot(player.vel.x, player.vel.z);
     if (player.grounded && horizSpeed > 0.8) {
-      player.bobTime += dt * (player.sprinting ? 13 : 9.2);
+      player.bobTime += dt * (player.sprinting ? 13 : 9.4);
       player.footstepTimer -= dt;
       if (player.footstepTimer <= 0) {
         sfx.playFootstep();
         player.footstepTimer = player.sprinting ? 0.28 : 0.4;
       }
     }
-    const bobY = player.grounded ? Math.sin(player.bobTime) * 0.032 * Math.min(1, horizSpeed / 7) : 0;
+    // Cleaner, tighter headbob while ADS for rock-solid precision tracking
+    const bobAmp = player.ads ? 0.008 : 0.024;
+    const bobTarget = player.grounded ? Math.sin(player.bobTime) * bobAmp * Math.min(1, horizSpeed / 7) : 0;
+    player._lastBobY = THREE.MathUtils.lerp(player._lastBobY || 0, bobTarget, 1 - Math.exp(-16 * dt));
+
+    // Subtle strafe banking roll (~1 degree, zero crosshair offset)
+    const rightX = Math.cos(player.yaw);
+    const rightZ = -Math.sin(player.yaw);
+    const strafeVel = player.vel.x * rightX + player.vel.z * rightZ;
+    const targetRoll = THREE.MathUtils.clamp(-strafeVel * 0.0022, -0.022, 0.022) * (player.ads ? 0.35 : 1);
+    player._camRoll = THREE.MathUtils.lerp(player._camRoll || 0, targetRoll, expRoll);
 
     camera.up.set(0, 1, 0);
-    camera.position.set(player.pos.x, player.pos.y + bobY, player.pos.z);
-    const finalPitch = THREE.MathUtils.clamp(player.pitch + player.recoilPitch + shakeY, -1.42, 1.42);
+    camera.position.set(player.pos.x, player.pos.y + player._lastBobY - (player._camLandDip || 0), player.pos.z);
+    const finalPitch = THREE.MathUtils.clamp(player.pitch + player.recoilPitch + shakeY, -1.52, 1.52);
     const finalYaw = player.yaw + shakeX;
-    camera.rotation.set(finalPitch, finalYaw, 0, "YXZ");
+    camera.rotation.set(finalPitch, finalYaw, (player._camRoll || 0) + shakeZ, "YXZ");
 
-    // Smooth FOV (ADS / Sprint)
-    const targetFov = player.dashTimer > 0 ? settings.fov + 14 : player.ads ? settings.fov - 18 : player.sprinting ? settings.fov + 9 : settings.fov;
-    if (Math.abs(camera.fov - targetFov) > 0.05) {
-      camera.fov = THREE.MathUtils.lerp(camera.fov, targetFov, Math.min(1, 12 * dt));
+    // Snappy competitive FOV (ADS / Sprint / Dash)
+    const targetFov = player.dashTimer > 0 ? settings.fov + 12 : player.ads ? settings.fov - 18 : player.sprinting ? settings.fov + 7 : settings.fov;
+    if (Math.abs(camera.fov - targetFov) > 0.04) {
+      camera.fov = THREE.MathUtils.lerp(camera.fov, targetFov, expFov);
       camera.updateProjectionMatrix();
     }
 
@@ -10077,17 +10109,26 @@
   document.addEventListener('mousemove', e => {
     if (state !== 'playing') return;
     const ySign = settings.invertY ? -1 : 1;
+    // Focal-length (Monitor Distance) FOV scaling for 1:1 ADS consistency
+    const baseTan = Math.tan(Math.max(40, settings.fov) * Math.PI / 360);
+    const currTan = Math.tan(Math.max(25, camera.fov) * Math.PI / 360);
+    const adsScale = player.ads ? ((currTan / baseTan) * (settings.adsSens / 0.55) * 0.72) : 1;
     if (pointerLocked) {
-      const m = 0.0022 * settings.sens * (player.ads ? settings.adsSens : 1);
-      player.yaw -= e.movementX * m;
-      player.pitch = THREE.MathUtils.clamp(player.pitch - e.movementY * m * ySign, -1.42, 1.42);
+      const mx = e.movementX || 0;
+      const my = e.movementY || 0;
+      // Guard against Chromium/Windows pointer-lock jump spikes
+      if (Math.abs(mx) > 250 || Math.abs(my) > 250) return;
+      const m = 0.00215 * settings.sens * adsScale;
+      player.yaw -= mx * m;
+      player.pitch = THREE.MathUtils.clamp(player.pitch - my * m * ySign, -1.52, 1.52);
     } else if (dragAiming) {
       const dx = e.clientX - lastDragX;
       const dy = e.clientY - lastDragY;
       lastDragX = e.clientX; lastDragY = e.clientY;
-      const m = 0.005 * settings.sens * (player.ads ? settings.adsSens : 1);
+      if (Math.abs(dx) > 250 || Math.abs(dy) > 250) return;
+      const m = 0.0046 * settings.sens * adsScale;
       player.yaw -= dx * m;
-      player.pitch = THREE.MathUtils.clamp(player.pitch - dy * m * ySign, -1.42, 1.42);
+      player.pitch = THREE.MathUtils.clamp(player.pitch - dy * m * ySign, -1.52, 1.52);
     }
   });
 
